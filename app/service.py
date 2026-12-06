@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 
 from . import db, planner
@@ -86,7 +87,7 @@ def _mark_stalled(conn, row: sqlite3.Row, hand: int, next_strike: int,
         """
         UPDATE sessions
         SET hand = ?, next_strike = ?, used_rounds = ?, status = ?,
-            stop_reason = ?, updated_at = ?
+            stop_reason = ?, needs_replan = 0, replan_prefix = '', updated_at = ?
         WHERE id = ?
         """,
         (hand, next_strike, used, STATUS_STALLED, reason, db.now_iso(), row["id"]),
@@ -100,7 +101,7 @@ def _mark_completed(conn, row: sqlite3.Row, hand: int, next_strike: int,
         """
         UPDATE sessions
         SET hand = ?, next_strike = ?, used_rounds = ?, status = ?,
-            stop_reason = '', updated_at = ?
+            stop_reason = '', needs_replan = 0, replan_prefix = '', updated_at = ?
         WHERE id = ?
         """,
         (hand, next_strike, used, STATUS_COMPLETED, db.now_iso(), row["id"]),
@@ -203,6 +204,8 @@ def get_session(session_id: int) -> dict:
             "revision": row["revision"],
             "status": row["status"],
             "stop_reason": row["stop_reason"],
+            "needs_replan": bool(row["needs_replan"]),
+            "replan_prefix": row["replan_prefix"],
             "steps": [dict(s) for s in steps],
             "history": [dict(s) for s in history],
             "events": [dict(e) for e in events],
@@ -230,7 +233,13 @@ def list_sessions() -> list[dict]:
 
 
 def confirm_step(session_id: int, data) -> dict:
-    """回填当前步的实际结果；有出入则收起旧步骤、按实况续排。"""
+    """回填当前步的实际结果；拆成两个独立提交的事务，实况登记绝不因续排中断而回滚。
+
+    事务一（登记，先落盘）：写入本步实况、照扣放响轮数、更新实测针位/敲击数、
+    收起后续旧步骤；若还需续排则置 ``needs_replan=1`` 并提交。
+    事务二（续排，可重试）：仅当挂起标记存在时按实况生成新修订，幂等且只生效一版。
+    即使服务在两事务之间重启，重开原单仍能看到实况与剩余额度，从这笔登记接着排。
+    """
     actual_hand = _int_field(data, "actual_hand", "实际针位", 1, 12)
     actual_next = _int_field(data, "actual_next", "实际下一次敲击数", 1, 12)
     actual_strikes = _int_field(data, "actual_strikes", "本步实际放响轮数", 0, 999)
@@ -238,10 +247,16 @@ def confirm_step(session_id: int, data) -> dict:
     conn = db.connect()
     try:
         db.init_db(conn)
+
+        # ---- 事务一：实况登记（独立提交，先于续排持久化）----
         with db.transaction(conn):
             row = _session_row(conn, session_id)
             if row["status"] != STATUS_ACTIVE:
                 raise ServiceError("这次调校已结束，不能再回填")
+            if row["needs_replan"]:
+                raise ServiceError(
+                    "上一步的实况已登记、续排尚未完成，请先点「继续续排」再回填。"
+                )
             pending = _pending_step(conn, session_id, row["revision"])
             if pending is None:
                 raise ServiceError("当前没有待回填的步骤")
@@ -261,9 +276,10 @@ def confirm_step(session_id: int, data) -> dict:
             mismatch = (actual_hand != pending["to_hand"]
                         or actual_next != pending["to_next"]
                         or actual_strikes != planned_strikes)
-
             used = row["used_rounds"] + actual_strikes
 
+            # 原子地把该步从“待回填”置为“已确认”；并发/重复提交只有一笔生效，
+            # 实况只记一次、放响轮数只扣一次。
             conn.execute(
                 """
                 UPDATE steps
@@ -277,77 +293,150 @@ def confirm_step(session_id: int, data) -> dict:
             if conn.execute("SELECT changes()").fetchone()[0] != 1:
                 raise ServiceError("这一步已被其他窗口回填，请刷新页面查看最新步骤。")
 
-            if not mismatch:
-                next_revision = row["revision"]
-                conn.execute(
-                    """
-                    UPDATE sessions
-                    SET hand = ?, next_strike = ?, used_rounds = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (actual_hand, actual_next, used, db.now_iso(), session_id),
-                )
-                _event(
-                    conn, session_id, "confirmed",
-                    f"第 {pending['seq']} 步（{ACTION_LABELS[pending['action']]}）"
-                    f"与计划一致；本步放响 {actual_strikes} 轮，累计 {used} 轮。",
-                )
-                row = _session_row(conn, session_id)
-                step_after = _pending_step(conn, session_id, next_revision)
-                aligned = planner.is_aligned(actual_hand, actual_next, row["target"])
-                if used > row["limit_rounds"]:
-                    message = _reschedule(conn, row, actual_hand, actual_next, used,
-                                          "本步实际放响已超出限额。")
-                elif step_after is None:
-                    if aligned:
-                        _mark_completed(conn, row, actual_hand, actual_next, used,
-                                        "全部步骤完成，针位与下一次敲击已对齐目标。")
-                        message = "全部步骤完成，针位与报时已对齐目标。"
-                    else:
-                        # 理论上计划终点必然对齐；若数据异常，按实况补排。
-                        message = _reschedule(conn, row, actual_hand, actual_next,
-                                              used, "计划走完但实况未对齐，按实况补排。")
-                else:
-                    message = f"第 {pending['seq']} 步回填一致，继续下一步。"
-                return {"mismatch": False, "message": message}
-
-            # 有出入：本步记录实际，收起该修订中后续未做步骤，按实况续排。
-            superseded = conn.execute(
-                """
-                UPDATE steps SET status = ?
-                WHERE session_id = ? AND revision = ? AND seq > ? AND status = ?
-                """,
-                (STEP_SUPERSEDED, session_id, row["revision"], pending["seq"],
-                 STEP_PENDING),
-            ).rowcount
+            # 实测针位、下一次敲击数、已放响轮数立即落到调校单主记录上。
             conn.execute(
-                "UPDATE sessions SET hand = ?, next_strike = ?, used_rounds = ?,"
-                " updated_at = ? WHERE id = ?",
+                """
+                UPDATE sessions
+                SET hand = ?, next_strike = ?, used_rounds = ?, updated_at = ?
+                WHERE id = ?
+                """,
                 (actual_hand, actual_next, used, db.now_iso(), session_id),
             )
-            _event(
-                conn, session_id, "mismatch",
-                f"第 {pending['seq']} 步结果有出入：实际针位 {actual_hand} 点、"
-                f"下一次敲 {actual_next} 下、实际放响 {actual_strikes} 轮"
-                f"（计划 {pending['planned_strikes']} 轮）。收起后续 "
-                f"{superseded} 步，按实况续排；已放响轮数照扣，累计 {used} 轮。",
+
+            need_replan, prefix = _settle_registration(
+                conn, row, pending, actual_hand, actual_next, actual_strikes, used,
+                mismatch,
             )
-            row = _session_row(conn, session_id)
-            message = _reschedule(conn, row, actual_hand, actual_next, used,
-                                  "结果有出入，已收起旧步骤并按实况续排。")
-            return {"mismatch": True, "message": message}
+        # 事务一已提交：此刻重启，实况、扣减、收起状态都已在原单上。
+
+        if not need_replan:
+            return {
+                "mismatch": False,
+                "message": f"第 {pending['seq']} 步回填一致，继续下一步。",
+            }
+
+        # ---- 事务二：按实况续排（中断后可安全重试，幂等）----
+        if os.environ.get("CLOCK_CRASH_BEFORE_REPLAN") == "1":
+            # 仅演示/自测用：登记事务已提交、续排事务尚未开始时强制中断进程，
+            # 模拟服务在此窗口重启。正常部署不设置该环境变量即完全不触发。
+            raise SystemExit(99)
+        message = _run_replan(conn, session_id)
+        return {"mismatch": mismatch, "message": message}
     finally:
         conn.close()
 
 
+def _settle_registration(conn, row: sqlite3.Row, pending: sqlite3.Row,
+                         actual_hand: int, actual_next: int, actual_strikes: int,
+                         used: int, mismatch: bool) -> tuple[bool, str]:
+    """登记事务内的收尾判断：决定是否挂起续排，并写对应流水。
+
+    返回 ``(是否需要续排, 续排说明前缀)``。需要续排时把后续待做步骤收起、
+    置 ``needs_replan=1``；新方案生成前不会回填任何新步骤。
+    """
+    session_id = row["id"]
+    if mismatch:
+        superseded = conn.execute(
+            """
+            UPDATE steps SET status = ?
+            WHERE session_id = ? AND revision = ? AND seq > ? AND status = ?
+            """,
+            (STEP_SUPERSEDED, session_id, row["revision"], pending["seq"],
+             STEP_PENDING),
+        ).rowcount
+        prefix = "结果有出入，已收起旧步骤并按实况续排。"
+        conn.execute(
+            "UPDATE sessions SET needs_replan = 1, replan_prefix = ? WHERE id = ?",
+            (prefix, session_id),
+        )
+        _event(
+            conn, session_id, "mismatch",
+            f"第 {pending['seq']} 步结果有出入：实际针位 {actual_hand} 点、"
+            f"下一次敲 {actual_next} 下、实际放响 {actual_strikes} 轮"
+            f"（计划 {pending['planned_strikes']} 轮）。收起后续 "
+            f"{superseded} 步，按实况续排；已放响轮数照扣，累计 {used} 轮。",
+        )
+        return True, prefix
+
+    _event(
+        conn, session_id, "confirmed",
+        f"第 {pending['seq']} 步（{ACTION_LABELS[pending['action']]}）"
+        f"与计划一致；本步放响 {actual_strikes} 轮，累计 {used} 轮。",
+    )
+
+    refreshed = _session_row(conn, session_id)
+    step_after = _pending_step(conn, session_id, refreshed["revision"])
+    if used > refreshed["limit_rounds"]:
+        conn.execute(
+            """
+            UPDATE steps SET status = ?
+            WHERE session_id = ? AND revision = ? AND status = ?
+            """,
+            (STEP_SUPERSEDED, session_id, refreshed["revision"], STEP_PENDING),
+        )
+        prefix = "本步实际放响已超出限额。"
+        conn.execute(
+            "UPDATE sessions SET needs_replan = 1, replan_prefix = ? WHERE id = ?",
+            (prefix, session_id),
+        )
+        return True, prefix
+    if step_after is None:
+        if planner.is_aligned(actual_hand, actual_next, refreshed["target"]):
+            prefix = "全部步骤完成，针位与下一次敲击已对齐目标。"
+        else:
+            # 理论上计划终点必然对齐；若数据异常，按实况补排。
+            prefix = "计划走完但实况未对齐，按实况补排。"
+        conn.execute(
+            "UPDATE sessions SET needs_replan = 1, replan_prefix = ? WHERE id = ?",
+            (prefix, session_id),
+        )
+        return True, prefix
+    return False, ""
+
+
+def resume_replan(session_id: int) -> dict:
+    """从已落盘的实况登记继续续排（重启恢复入口）。
+
+    幂等：挂起标记不存在时直接返回当前状态，重复点击/重复请求只生效一版新方案。
+    排不出就停工，实况与已扣轮数保留不动。
+    """
+    conn = db.connect()
+    try:
+        db.init_db(conn)
+        message = _run_replan(conn, session_id)
+        return {"message": message}
+    finally:
+        conn.close()
+
+
+def _run_replan(conn, session_id: int) -> str:
+    """在独立事务里执行一次续排；靠 ``needs_replan`` 标记保证幂等。"""
+    with db.transaction(conn):
+        row = _session_row(conn, session_id)
+        if not row["needs_replan"]:
+            # 幂等：重复续排请求直接返回当前状态，不再生成新修订。
+            if row["status"] == STATUS_COMPLETED:
+                return "续排已完成，本单已完工。"
+            if row["status"] == STATUS_STALLED:
+                return f"无解，停工：{row['stop_reason']}"
+            return "新方案已生效，无需重复续排，请直接回填当前步骤。"
+        prefix = row["replan_prefix"] or "按实况续排。"
+        return _reschedule(conn, row, row["hand"], row["next_strike"],
+                           row["used_rounds"], prefix)
+
+
 def _reschedule(conn, row: sqlite3.Row, hand: int, next_strike: int,
                 used: int, prefix: str) -> str:
-    """按实况从新修订续排；无解则停工。返回展示消息。"""
+    """按实况从新修订续排；无解则停工。返回展示消息。
+
+    本函数运行在续排事务内，所有出口都会清掉 ``needs_replan`` 挂起标记；
+    无论调用几次，同一笔登记只产生一版新修订。
+    """
     session_id = row["id"]
     limit = row["limit_rounds"]
     remaining = limit - used
 
-    # 无论续排还是停工，当前修订里尚未做的步骤都作废。
+    # 无论续排还是停工，当前修订里尚未做的步骤都作废（重试时为幂等空操作）。
     conn.execute(
         """
         UPDATE steps SET status = ?
@@ -368,17 +457,8 @@ def _reschedule(conn, row: sqlite3.Row, hand: int, next_strike: int,
                         f"{prefix} 实况已在目标整点且报时对位，无需再排步骤。")
         return "实况已对齐目标，无需再排步骤。"
 
-    if remaining < 0:  # pragma: no cover - 已在上方拦截
-        reason = (f"已放响 {used} 轮，超过限额 {limit} 轮，无额度继续，应停工核对。")
-        _mark_stalled(conn, row, hand, next_strike, used, reason)
-        return f"无解，停工：{reason}"
-
     plan = planner.build_plan(hand, next_strike, row["target"], remaining, row["strategy"])
     revision = row["revision"] + 1
-    conn.execute(
-        "UPDATE sessions SET revision = ?, updated_at = ? WHERE id = ?",
-        (revision, db.now_iso(), session_id),
-    )
     if not plan["feasible"]:
         _mark_stalled(conn, row, hand, next_strike, used, plan["reason"])
         return f"无解，停工：{plan['reason']}"
@@ -387,6 +467,14 @@ def _reschedule(conn, row: sqlite3.Row, hand: int, next_strike: int,
                         f"{prefix} 按实况核对后已对齐，无需更多步骤。")
         return "按实况核对后已对齐，无需更多步骤。"
 
+    conn.execute(
+        """
+        UPDATE sessions
+        SET revision = ?, needs_replan = 0, replan_prefix = '', updated_at = ?
+        WHERE id = ?
+        """,
+        (revision, db.now_iso(), session_id),
+    )
     _insert_plan(conn, session_id, revision, plan)
     _event(
         conn, session_id, "replanned",

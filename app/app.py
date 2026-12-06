@@ -103,6 +103,21 @@ def create_app(db_path: str | None = None) -> Flask:
         flash(result["message"], "warn" if result["mismatch"] else "ok")
         return redirect(url_for("session_detail", session_id=session_id))
 
+    @app.post("/sessions/<int:session_id>/replan")
+    def replan(session_id):
+        try:
+            result = service.resume_replan(session_id)
+        except service.ServiceError as exc:
+            flash(str(exc), "error")
+            try:
+                session = service.get_session(session_id)
+            except service.ServiceError:
+                return redirect(url_for("index"))
+            return render_template("session.html", session=session,
+                                   strategies=planner.STRATEGY_LABELS), 400
+        flash(result["message"], "warn")
+        return redirect(url_for("session_detail", session_id=session_id))
+
     @app.post("/sessions/<int:session_id>/delete")
     def delete(session_id: int):
         service.delete_session(session_id)

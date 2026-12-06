@@ -28,6 +28,15 @@
   <div class="notice notice-done">
     <strong>已完工。</strong>{{ session.events[0].message if session.events else '' }}
   </div>
+{% elif session.needs_replan %}
+  <div class="notice notice-replan">
+    <strong>实况已登记，等待续排。</strong>
+    上一步的实测针位、下一次敲击数和已扣放响轮数已保留在本单；后续旧步骤已收起，
+    新方案生成前暂停回填。
+    <form method="post" action="{{ url_for('replan', session_id=session.id) }}" class="inline-form">
+      <button type="submit">继续续排</button>
+    </form>
+  </div>
 {% endif %}
 
 <section class="stats">
@@ -53,7 +62,7 @@
   </div>
 </section>
 
-{% if session.pending %}
+{% if session.pending and not session.needs_replan %}
 <section class="panel">
   <h2>第 {{ session.pending.seq }} 步 · 待回填</h2>
   <p class="step-line">

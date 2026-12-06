@@ -143,6 +143,12 @@ table.old td { padding: 6px 10px; }
 }
 .notice-stop { background: #f7e3e0; border: 1px solid #e0bdb8; color: var(--stop); }
 .notice-done { background: #e6efe8; border: 1px solid #bfd3c5; color: var(--ok); }
+.notice-replan {
+  background: #fdf0d2; border: 1px solid #ecd6a6; color: var(--warn);
+  display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+}
+.inline-form { margin: 0; display: inline-flex; }
+.inline-form button { padding: 7px 16px; }
 
 .stats {
   display: grid;

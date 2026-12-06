@@ -24,8 +24,10 @@ CREATE TABLE IF NOT EXISTS sessions (
     next_strike   INTEGER NOT NULL,
     used_rounds   INTEGER NOT NULL DEFAULT 0,
     revision      INTEGER NOT NULL DEFAULT 1,
-    status        TEXT    NOT NULL DEFAULT 'active',
-    stop_reason   TEXT    NOT NULL DEFAULT ''
+    status        TEXT NOT NULL DEFAULT 'active',
+    stop_reason   TEXT    NOT NULL DEFAULT '',
+    needs_replan  INTEGER NOT NULL DEFAULT 0,
+    replan_prefix TEXT    NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS steps (
@@ -88,6 +90,20 @@ def init_db(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA journal_mode = WAL")
     # 建表语句在隐式事务外执行，避免与 BEGIN IMMEDIATE 写入事务冲突。
     conn.executescript(SCHEMA)
+    _migrate(conn)
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """对旧库做轻量补列，保证重启升级后老调校单仍能继续续排。"""
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(sessions)")}
+    if "needs_replan" not in columns:
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN needs_replan INTEGER NOT NULL DEFAULT 0"
+        )
+    if "replan_prefix" not in columns:
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN replan_prefix TEXT NOT NULL DEFAULT ''"
+        )
 
 
 def transaction(conn: sqlite3.Connection):
