@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block title %}调校台 · 钟表馆{% endblock %}
+{% block content %}
+<section class="panel">
+  <h1>开一张调校单</h1>
+  <p class="hint">
+    填入师傅实测的当前针位、下一次会敲几下、想对到的目标整点，以及本轮允许再放响的轮数。
+    系统会在限额内排出步骤；限额不够时会直接提示停工。
+  </p>
+  <form class="grid" method="post" action="{{ url_for('create_session') }}">
+    {% set f = form if form is defined else {} %}
+    <label>当前针位（1–12）
+      <input type="number" name="hand" min="1" max="12" required value="{{ f.get('hand', 3) }}">
+    </label>
+    <label>下一次敲击数（1–12）
+      <input type="number" name="next_strike" min="1" max="12" required value="{{ f.get('next_strike', 5) }}">
+    </label>
+    <label>目标整点（1–12）
+      <input type="number" name="target" min="1" max="12" required value="{{ f.get('target', 6) }}">
+    </label>
+    <label>允许再放响的轮数
+      <input type="number" name="limit" min="0" max="999" required value="{{ f.get('limit', 8) }}">
+    </label>
+    <label class="wide">排程方案
+      <select name="strategy">
+        {% for key, label in strategies.items() %}
+          <option value="{{ key }}" {% if f.get('strategy') == key %}selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <div class="actions wide">
+      <button type="submit">排出步骤</button>
+    </div>
+  </form>
+</section>
+
+<section class="panel">
+  <h2>调校记录</h2>
+  {% if sessions %}
+    <table class="records">
+      <thead>
+        <tr>
+          <th>#</th><th>建单时间</th><th>起点</th><th>目标</th>
+          <th>放响</th><th>修订</th><th>状态</th><th></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for s in sessions %}
+          <tr>
+            <td>{{ s.id }}</td>
+            <td class="mono">{{ s.created_at.replace('T', ' ') }}</td>
+            <td>针 {{ s.initial_hand }} 点 · 下一次 {{ s.initial_next }} 下</td>
+            <td>{{ s.target }} 点</td>
+            <td>{{ s.used_rounds }} / {{ s.limit_rounds }}</td>
+            <td>v{{ s.revision }}</td>
+            <td><span class="badge badge-{{ s.status }}">{{ status_label(s.status) }}</span></td>
+            <td><a href="{{ url_for('session_detail', session_id=s.id) }}">打开</a></td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p class="empty">还没有记录。先在上面开一张调校单。</p>
+  {% endif %}
+</section>
+{% endblock %}

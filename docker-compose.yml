@@ -1,0 +1,16 @@
+services:
+  clock:
+    build: .
+    image: clock-hall:local
+    container_name: clock-hall
+    ports:
+      - "8000:5000"
+    environment:
+      CLOCK_DB: /data/clock.db
+      CLOCK_SECRET: change-me-in-production
+    volumes:
+      - clock-data:/data
+    restart: unless-stopped
+
+volumes:
+  clock-data:
